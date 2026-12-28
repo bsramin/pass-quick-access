@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+import Darwin
 import Foundation
 
 struct ProcessResult: Sendable {
@@ -21,9 +22,9 @@ extension ProcessRunning {
     }
 }
 
-/// Runs the process for real. Output is captured through temporary files rather
-/// than pipes to avoid the classic 64 KB pipe-buffer deadlock when a vault
-/// listing is large.
+/// Runs the process for real. Output is read through pipes, never a file,
+/// because a vault listing carries every password in it. Both pipes are drained
+/// while the process runs, so a large listing can't fill one and deadlock.
 struct SystemProcessRunner: ProcessRunning {
     func run(executable: URL, arguments: [String], environment: [String: String]?, timeout: Duration) async throws -> ProcessResult {
         try await withCheckedThrowingContinuation { continuation in
@@ -41,24 +42,14 @@ struct SystemProcessRunner: ProcessRunning {
         environment: [String: String]?,
         timeout: Duration
     ) throws -> ProcessResult {
-        let fileManager = FileManager.default
-        let outputURL = temporaryFileURL()
-        let errorURL = temporaryFileURL()
-        fileManager.createFile(atPath: outputURL.path, contents: nil)
-        fileManager.createFile(atPath: errorURL.path, contents: nil)
-        defer {
-            try? fileManager.removeItem(at: outputURL)
-            try? fileManager.removeItem(at: errorURL)
-        }
-
-        let outputHandle = try FileHandle(forWritingTo: outputURL)
-        let errorHandle = try FileHandle(forWritingTo: errorURL)
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
 
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
-        process.standardOutput = outputHandle
-        process.standardError = errorHandle
+        process.standardOutput = outputPipe
+        process.standardError = errorPipe
         if let environment {
             // Merge over the inherited environment so the child keeps PATH and the
             // rest while gaining the added keys (e.g. a one-shot login token).
@@ -73,19 +64,27 @@ struct SystemProcessRunner: ProcessRunning {
             throw PassCLIError.launchFailed(underlying: error)
         }
 
+        var output = PipeDrain(outputPipe)
+        var error = PipeDrain(errorPipe)
         let deadline = Date().addingTimeInterval(timeout.seconds)
         var didTimeOut = false
-        while process.isRunning {
+        while true {
+            // Sampled before draining: once the process is gone, everything it
+            // wrote is already in the pipes and one more pass collects it. End of
+            // file is not awaited, because a daemon it left behind may hold the
+            // pipes open for as long as it lives.
+            let isRunning = process.isRunning
+            output.readAvailable()
+            error.readAvailable()
+            guard isRunning else { break }
             if Date() >= deadline {
                 process.terminate()
                 didTimeOut = true
                 break
             }
-            Thread.sleep(forTimeInterval: 0.02)
+            PipeDrain.wait(for: output, error, milliseconds: 20)
         }
         process.waitUntilExit()
-        try? outputHandle.close()
-        try? errorHandle.close()
 
         if didTimeOut {
             throw PassCLIError.timedOut
@@ -93,14 +92,48 @@ struct SystemProcessRunner: ProcessRunning {
 
         return ProcessResult(
             status: process.terminationStatus,
-            stdout: (try? Data(contentsOf: outputURL)) ?? Data(),
-            stderr: (try? Data(contentsOf: errorURL)) ?? Data()
+            stdout: output.data,
+            stderr: error.data
         )
     }
+}
 
-    private static func temporaryFileURL() -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("pass-quick-access-" + UUID().uuidString)
+/// Collects what a child writes to a pipe without ever blocking on it.
+private struct PipeDrain {
+    private(set) var data = Data()
+    private let handle: FileHandle
+    private var isAtEnd = false
+
+    init(_ pipe: Pipe) {
+        handle = pipe.fileHandleForReading
+        let descriptor = handle.fileDescriptor
+        _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
+    }
+
+    /// Bounded, so a child that never stops writing can't keep the caller from
+    /// checking its deadline. The bound is far above what a pipe can hold.
+    mutating func readAvailable() {
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        for _ in 0..<16 where !isAtEnd {
+            let count = read(handle.fileDescriptor, &buffer, buffer.count)
+            if count > 0 {
+                data.append(contentsOf: buffer[..<count])
+            } else if count == 0 {
+                isAtEnd = true
+            } else if errno != EINTR {
+                return
+            }
+        }
+    }
+
+    /// Returns as soon as either pipe has something to read, or after the
+    /// timeout. `poll` skips a negative descriptor, so a finished pipe doesn't
+    /// wake it over and over.
+    static func wait(for first: PipeDrain, _ second: PipeDrain, milliseconds: Int32) {
+        var descriptors = [first, second].map { drain in
+            pollfd(fd: drain.isAtEnd ? -1 : drain.handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        }
+        _ = poll(&descriptors, nfds_t(descriptors.count), milliseconds)
     }
 }
 
